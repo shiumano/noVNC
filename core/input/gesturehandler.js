@@ -16,8 +16,6 @@ const GH_LONGPRESS = 16;
 const GH_TWODRAG   = 32;
 const GH_PINCH     = 64;
 
-const GH_INITSTATE = 127;
-
 const GH_MOVE_THRESHOLD = 50;
 const GH_ANGLE_THRESHOLD = 90; // Degrees
 
@@ -34,10 +32,22 @@ const GH_LONGPRESS_TIMEOUT = 1000;
 const GH_TWOTOUCH_TIMEOUT = 50;
 
 export default class GestureHandler {
-    constructor() {
+    // options: moveThreshold, enableLongpress, longpressTimeout,
+    // moveTimeout (auto-promote an idle single touch to a drag; null disables)
+    constructor(options = {}) {
         this._target = null;
 
-        this._state = GH_INITSTATE;
+        this._moveThreshold = options.moveThreshold ?? GH_MOVE_THRESHOLD;
+        this._enableLongpress = options.enableLongpress ?? true;
+        this._longpressDelay = options.longpressTimeout ?? GH_LONGPRESS_TIMEOUT;
+        this._moveTimeout = options.moveTimeout ?? null;
+
+        this._initState = GH_ONETAP | GH_TWOTAP | GH_THREETAP |
+            GH_DRAG | GH_TWODRAG | GH_PINCH;
+        if (this._enableLongpress) {
+            this._initState |= GH_LONGPRESS;
+        }
+        this._state = this._initState;
 
         this._tracked = [];
         this._ignored = [];
@@ -46,9 +56,15 @@ export default class GestureHandler {
         this._releaseStart = 0.0;
 
         this._longpressTimeoutId = null;
+        this._moveTimeoutId = null;
         this._twoTouchTimeoutId = null;
 
         this._boundEventHandler = this._eventHandler.bind(this);
+    }
+
+    // True while a lone touch hasn't yet resolved into onetap/drag/etc.
+    get pendingSingleTouch() {
+        return (this._tracked.length === 1) && !this._hasDetectedGesture();
     }
 
     attach(target) {
@@ -71,6 +87,7 @@ export default class GestureHandler {
         }
 
         this._stopLongpressTimeout();
+        this._stopMoveTimeout();
         this._stopTwoTouchTimeout();
 
         this._target.removeEventListener('touchstart',
@@ -147,12 +164,16 @@ export default class GestureHandler {
 
         switch (this._tracked.length) {
             case 1:
-                this._startLongpressTimeout();
+                if (this._enableLongpress) {
+                    this._startLongpressTimeout();
+                }
+                this._startMoveTimeout();
                 break;
 
             case 2:
                 this._state &= ~(GH_ONETAP | GH_DRAG | GH_LONGPRESS);
                 this._stopLongpressTimeout();
+                this._stopMoveTimeout();
                 break;
 
             case 3:
@@ -187,13 +208,14 @@ export default class GestureHandler {
 
         if (!this._hasDetectedGesture()) {
             // Ignore moves smaller than the minimum threshold
-            if (Math.hypot(deltaX, deltaY) < GH_MOVE_THRESHOLD) {
+            if (Math.hypot(deltaX, deltaY) < this._moveThreshold) {
                 return;
             }
 
             // Can't be a tap or long press as we've seen movement
             this._state &= ~(GH_ONETAP | GH_TWOTAP | GH_THREETAP | GH_LONGPRESS);
             this._stopLongpressTimeout();
+            this._stopMoveTimeout();
 
             if (this._tracked.length !== 1) {
                 this._state &= ~(GH_DRAG);
@@ -216,7 +238,7 @@ export default class GestureHandler {
                 // We know that the current touch moved far enough,
                 // but unless both touches moved further than their
                 // threshold we don't want to disqualify any gestures
-                if (prevDeltaMove > GH_MOVE_THRESHOLD) {
+                if (prevDeltaMove > this._moveThreshold) {
 
                     // The angle difference between the direction of the touch points
                     let deltaAngle = Math.abs(touch.angle - prevTouch.angle);
@@ -258,7 +280,7 @@ export default class GestureHandler {
             // And reset the state if there are no more touches
             if ((this._ignored.length === 0) &&
                 (this._tracked.length === 0)) {
-                this._state = GH_INITSTATE;
+                this._state = this._initState;
                 this._waitingRelease = false;
             }
             return;
@@ -279,6 +301,7 @@ export default class GestureHandler {
             // Or something that relies on more time
             this._state &= ~GH_LONGPRESS;
             this._stopLongpressTimeout();
+            this._stopMoveTimeout();
 
             if (!this._waitingRelease) {
                 this._releaseStart = Date.now();
@@ -344,7 +367,7 @@ export default class GestureHandler {
 
         // We reset the state if ignored is empty
         if ((this._ignored.length === 0)) {
-            this._state = GH_INITSTATE;
+            this._state = this._initState;
             this._waitingRelease = false;
         }
     }
@@ -373,7 +396,7 @@ export default class GestureHandler {
     _startLongpressTimeout() {
         this._stopLongpressTimeout();
         this._longpressTimeoutId = setTimeout(() => this._longpressTimeout(),
-                                              GH_LONGPRESS_TIMEOUT);
+                                              this._longpressDelay);
     }
 
     _stopLongpressTimeout() {
@@ -388,6 +411,34 @@ export default class GestureHandler {
 
         this._state = GH_LONGPRESS;
         this._pushEvent('gesturestart');
+    }
+
+    _startMoveTimeout() {
+        this._stopMoveTimeout();
+        if (this._moveTimeout === null) { return; }
+        this._moveTimeoutId = setTimeout(() => this._idleMoveTimeout(), this._moveTimeout);
+    }
+
+    _stopMoveTimeout() {
+        clearTimeout(this._moveTimeoutId);
+        this._moveTimeoutId = null;
+    }
+
+    // Idle single touch -> drag, so slow drags aren't missed
+    _idleMoveTimeout() {
+        if (this._hasDetectedGesture() || (this._tracked.length !== 1)) {
+            return;
+        }
+
+        this._state &= ~(GH_ONETAP | GH_TWOTAP | GH_THREETAP | GH_LONGPRESS | GH_TWODRAG | GH_PINCH);
+        this._stopLongpressTimeout();
+
+        if (!this._hasDetectedGesture()) {
+            return;
+        }
+
+        this._pushEvent('gesturestart');
+        this._pushEvent('gesturemove');
     }
 
     _startTwoTouchTimeout() {

@@ -71,6 +71,12 @@ export default class Display {
     }
 
     get clipViewport() { return this._clipViewport; }
+
+    // Current viewport location/size in framebuffer coords
+    get viewport() {
+        const vp = this._viewportLoc;
+        return { x: vp.x, y: vp.y, w: vp.w, h: vp.h };
+    }
     set clipViewport(viewport) {
         this._clipViewport = viewport;
         // May need to readjust the viewport dimensions

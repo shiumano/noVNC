@@ -185,6 +185,9 @@ const UI = {
         UI.initSetting('autoconnect', false);
         UI.initSetting('view_clip', false);
         UI.initSetting('resize', 'off');
+        UI.initSetting('touch_input_mode', 'trackpad');
+        UI.initSetting('touch_trackpad_speed', 150);
+        UI.updateTouchSettingsState();
         UI.initSetting('quality', 6);
         UI.initSetting('compression', 2);
         UI.initSetting('shared', true);
@@ -367,6 +370,10 @@ const UI = {
         UI.addSettingChangeHandler('resize');
         UI.addSettingChangeHandler('resize', UI.applyResizeMode);
         UI.addSettingChangeHandler('resize', UI.updateViewClip);
+        UI.addSettingChangeHandler('touch_input_mode');
+        UI.addSettingChangeHandler('touch_input_mode', UI.updateTouchInputMode);
+        UI.addSettingChangeHandler('touch_trackpad_speed');
+        UI.addSettingChangeHandler('touch_trackpad_speed', UI.updateTouchTrackpadSpeed);
         UI.addSettingChangeHandler('quality');
         UI.addSettingChangeHandler('quality', UI.updateQuality);
         UI.addSettingChangeHandler('compression');
@@ -1181,6 +1188,8 @@ const UI = {
         UI.rfb.resizeSession = UI.getSetting('resize') === 'remote';
         UI.rfb.qualityLevel = parseInt(UI.getSetting('quality'));
         UI.rfb.compressionLevel = parseInt(UI.getSetting('compression'));
+        UI.rfb.touchInputMode = UI.getSetting('touch_input_mode');
+        UI.rfb.touchTrackpadSpeed = UI.getSetting('touch_trackpad_speed') / 100;
         UI.rfb.showDotCursor = UI.getSetting('show_dot');
 
         UI.updateViewOnly(); // requires UI.rfb
@@ -1534,7 +1543,7 @@ const UI = {
             viewDragButton.classList.remove("noVNC_selected");
         }
 
-        if (UI.rfb.clipViewport) {
+        if (UI.rfb.clipViewport && !(isTouchDevice && (UI.rfb.touchInputMode === 'trackpad'))) {
             viewDragButton.classList.remove("noVNC_hidden");
         } else {
             viewDragButton.classList.add("noVNC_hidden");
@@ -1889,6 +1898,44 @@ const UI = {
     updateShowDotCursor() {
         if (!UI.rfb) return;
         UI.rfb.showDotCursor = UI.getSetting('show_dot');
+    },
+
+    updateTouchInputMode() {
+        if (UI.rfb) {
+            UI.rfb.touchInputMode = UI.getSetting('touch_input_mode');
+        }
+        UI.updateTouchSettingsState();
+        // Trackpad mode forces the dot cursor on; reflect that in the UI
+        UI.updateShowDotCursor();
+        UI.updateViewDrag();
+    },
+
+    updateTouchTrackpadSpeed() {
+        if (!UI.rfb) return;
+        UI.rfb.touchTrackpadSpeed = UI.getSetting('touch_trackpad_speed') / 100;
+    },
+
+    // Touch-only settings: gray out entirely on non-touch devices, and
+    // gray out the trackpad-only ones (speed, forced dot cursor) in Classic
+    updateTouchSettingsState() {
+        const trackpad = UI.getSetting('touch_input_mode') === 'trackpad';
+
+        if (!isTouchDevice) {
+            UI.disableSetting('touch_input_mode');
+            UI.disableSetting('touch_trackpad_speed');
+            UI.enableSetting('show_dot');
+            return;
+        }
+
+        UI.enableSetting('touch_input_mode');
+
+        if (trackpad) {
+            UI.enableSetting('touch_trackpad_speed');
+            UI.forceSetting('show_dot', true);
+        } else {
+            UI.disableSetting('touch_trackpad_speed');
+            UI.enableSetting('show_dot');
+        }
     },
 
     updateLogging() {

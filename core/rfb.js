@@ -10,7 +10,7 @@
 import { toUnsigned32bit, toSigned32bit } from './util/int.js';
 import * as Log from './util/logging.js';
 import { encodeUTF8, decodeUTF8 } from './util/strings.js';
-import { dragThreshold, supportsWebCodecsH264Decode } from './util/browser.js';
+import { dragThreshold, isTouchDevice, supportsWebCodecsH264Decode } from './util/browser.js';
 import { clientToElement } from './util/element.js';
 import { setCapture } from './util/events.js';
 import EventTargetMixin from './util/eventtarget.js';
@@ -55,6 +55,19 @@ const GESTURE_ZOOMSENS = 75;
 const GESTURE_SCRLSENS = 50;
 const DOUBLE_TAP_TIMEOUT = 1000;
 const DOUBLE_TAP_THRESHOLD = 50;
+
+// Trackpad touch input mode
+const TOUCH_PENDING_CLICK_TIMEOUT = 300;
+// Max distance (px) between a tap and a following swipe start to still
+// count as "the same spot" (continues the tap into a drag)
+const TOUCH_DRAG_SAME_SPOT = 20;
+// Pinch zoom limits (min is a fallback; real min computed in _touchMinZoom())
+const TOUCH_ZOOM_MIN = 1.0;
+const TOUCH_ZOOM_MAX = 8.0;
+// Trackpad speed factor bounds (also settable per-instance)
+const TOUCH_TRACKPAD_SPEED_MIN = 0.5;
+const TOUCH_TRACKPAD_SPEED_MAX = 2.0;
+const TOUCH_TRACKPAD_SPEED_DEFAULT = 1.5;
 
 // Security types
 const securityTypeNone              = 1;
@@ -197,11 +210,29 @@ export default class RFB extends EventTargetMixin {
         this._accumulatedWheelDeltaX = 0;
         this._accumulatedWheelDeltaY = 0;
 
-        // Gesture state
+        // Gesture state (classic touch input mode)
         this._gestureLastTapTime = null;
         this._gestureFirstDoubleTapEv = null;
         this._gestureLastMagnitudeX = 0;
         this._gestureLastMagnitudeY = 0;
+
+        // Touch input mode selection
+        this._touchInputMode = 'trackpad'; // 'classic' or 'trackpad'
+        this._touchTrackpadSpeed = TOUCH_TRACKPAD_SPEED_DEFAULT;
+        this._touchGestureTargetEl = null;
+
+        // Touch trackpad state (trackpad touch input mode)
+        this._touchCursorAbs = null;    // Virtual cursor, framebuffer coords
+        this._touchPendingButton = 0;   // Held mousedown of a tap not yet resolved
+        this._touchPendingPos = null;   // Tap position, for the drag same-spot check
+        this._touchPendingTimer = null; // Pending-click -> click promotion timer
+        this._touchDragButton = 0;      // Button held during an active drag
+        this._touchDragLastPos = null;  // Last raw touch point during a drag
+        this._touchZoom = 1.0;          // Current local (pinch) zoom
+        this._touchZoomInitialized = false; // Has the initial zoom been set?
+        this._touchZoomStartDist = 0;   // Pinch finger distance baseline
+        this._touchZoomStartZoom = 1.0; // Zoom at pinch start
+        this._touchZoomAnchor = null;   // Framebuffer point kept centered while pinching
 
         // Bound event handlers
         this._eventHandlers = {
@@ -276,7 +307,7 @@ export default class RFB extends EventTargetMixin {
         this._remoteCapsLock = null; // Null indicates unknown or irrelevant
         this._remoteNumLock = null;
 
-        this._gestures = new GestureHandler();
+        this._gestures = new GestureHandler(this._touchGestureOptions());
 
         this._sock = new Websock();
         this._sock.on('open', this._socketOpen.bind(this));
@@ -375,6 +406,38 @@ export default class RFB extends EventTargetMixin {
     set showDotCursor(show) {
         this._showDotCursor = show;
         this._refreshCursor();
+    }
+
+    get touchInputMode() { return this._touchInputMode; }
+    set touchInputMode(mode) {
+        if ((mode !== 'classic') && (mode !== 'trackpad')) {
+            throw new Error("Invalid touch input mode: " + mode);
+        }
+        if (mode === this._touchInputMode) { return; }
+        this._touchInputMode = mode;
+        this._touchResetState();
+        if (this._touchGestureTargetEl !== null) {
+            // Already attached: rebuild against the new mode
+            this._touchDetachGestures();
+            this._touchAttachGestures();
+        }
+        if (mode === 'trackpad') {
+            // Establish and show the virtual cursor right away, rather
+            // than waiting for the next gesture to place it.
+            this._touchEnsureCursor();
+            this._touchSyncCursorVisual();
+        } else {
+            // Undo our forced clip+scale, back to the Scaling mode setting
+            this._updateClip();
+            this._updateScale();
+        }
+        this._refreshCursor();
+    }
+
+    get touchTrackpadSpeed() { return this._touchTrackpadSpeed; }
+    set touchTrackpadSpeed(speed) {
+        this._touchTrackpadSpeed = Math.max(TOUCH_TRACKPAD_SPEED_MIN,
+                                            Math.min(TOUCH_TRACKPAD_SPEED_MAX, speed));
     }
 
     get background() { return this._screen.style.background; }
@@ -579,7 +642,7 @@ export default class RFB extends EventTargetMixin {
         // Make our elements part of the page
         this._target.appendChild(this._screen);
 
-        this._gestures.attach(this._canvas);
+        this._touchAttachGestures();
 
         this._cursor.attach(this._canvas);
         this._refreshCursor();
@@ -604,10 +667,7 @@ export default class RFB extends EventTargetMixin {
         // Wheel events
         this._canvas.addEventListener("wheel", this._eventHandlers.handleWheel);
 
-        // Gesture events
-        this._canvas.addEventListener("gesturestart", this._eventHandlers.handleGesture);
-        this._canvas.addEventListener("gesturemove", this._eventHandlers.handleGesture);
-        this._canvas.addEventListener("gestureend", this._eventHandlers.handleGesture);
+        // Gesture events (see _touchAttachGestures)
 
         Log.Debug("<< RFB.connect");
     }
@@ -615,9 +675,7 @@ export default class RFB extends EventTargetMixin {
     _disconnect() {
         Log.Debug(">> RFB.disconnect");
         this._cursor.detach();
-        this._canvas.removeEventListener("gesturestart", this._eventHandlers.handleGesture);
-        this._canvas.removeEventListener("gesturemove", this._eventHandlers.handleGesture);
-        this._canvas.removeEventListener("gestureend", this._eventHandlers.handleGesture);
+        // Gesture events detached below via _touchDetachGestures()
         this._canvas.removeEventListener("wheel", this._eventHandlers.handleWheel);
         this._canvas.removeEventListener('mousedown', this._eventHandlers.handleMouse);
         this._canvas.removeEventListener('mouseup', this._eventHandlers.handleMouse);
@@ -628,7 +686,7 @@ export default class RFB extends EventTargetMixin {
         this._canvas.removeEventListener("touchstart", this._eventHandlers.focusCanvas);
         this._resizeObserver.disconnect();
         this._keyboard.ungrab();
-        this._gestures.detach();
+        this._touchDetachGestures();
         this._sock.close();
         try {
             this._target.removeChild(this._screen);
@@ -738,6 +796,9 @@ export default class RFB extends EventTargetMixin {
         window.requestAnimationFrame(() => {
             this._updateClip();
             this._updateScale();
+            if (isTouchDevice && (this._touchInputMode === 'trackpad')) {
+                this._touchRefreshLayout();
+            }
             this._saveExpectedClientSize();
         });
 
@@ -1287,12 +1348,63 @@ export default class RFB extends EventTargetMixin {
         }
     }
 
+    // ===== Touch input mode plumbing =====
+
+    _touchGestureOptions() {
+        if (this._touchInputMode === 'classic') {
+            return { enableLongpress: true };
+        }
+        return { moveThreshold: 12, enableLongpress: false, moveTimeout: 300 };
+    }
+
+    _touchGestureTarget() {
+        return (this._touchInputMode === 'trackpad') ? this._screen : this._canvas;
+    }
+
+    _touchAttachGestures() {
+        const target = this._touchGestureTarget();
+        this._gestures = new GestureHandler(this._touchGestureOptions());
+        this._gestures.attach(target);
+        target.addEventListener("gesturestart", this._eventHandlers.handleGesture);
+        target.addEventListener("gesturemove", this._eventHandlers.handleGesture);
+        target.addEventListener("gestureend", this._eventHandlers.handleGesture);
+        this._touchGestureTargetEl = target;
+    }
+
+    _touchDetachGestures() {
+        if (this._touchGestureTargetEl === null) { return; }
+        this._gestures.detach();
+        this._touchGestureTargetEl.removeEventListener("gesturestart", this._eventHandlers.handleGesture);
+        this._touchGestureTargetEl.removeEventListener("gesturemove", this._eventHandlers.handleGesture);
+        this._touchGestureTargetEl.removeEventListener("gestureend", this._eventHandlers.handleGesture);
+        this._touchGestureTargetEl = null;
+    }
+
+    // Clear in-progress touch state so a mode switch can't leave a button stuck
+    _touchResetState() {
+        if (this._touchPendingTimer !== null) {
+            clearTimeout(this._touchPendingTimer);
+            this._touchPendingTimer = null;
+        }
+        this._touchPendingButton = 0;
+        this._touchPendingPos = null;
+        this._touchDragButton = 0;
+        this._touchDragLastPos = null;
+        this._touchZoomStartDist = 0;
+        this._touchZoomAnchor = null;
+        this._gestureLastTapTime = null;
+        this._gestureFirstDoubleTapEv = null;
+        this._viewportDragging = false;
+        this._touchCursorAbs = null;
+        this._touchZoomInitialized = false;
+    }
+
     _fakeMouseMove(ev, elementX, elementY) {
         this._handleMouseMove(elementX, elementY);
         this._cursor.move(ev.detail.clientX, ev.detail.clientY);
     }
 
-    _handleTapEvent(ev, bmask) {
+    _handleTapEventClassic(ev, bmask) {
         let pos = clientToElement(ev.detail.clientX, ev.detail.clientY,
                                   this._canvas);
 
@@ -1324,6 +1436,14 @@ export default class RFB extends EventTargetMixin {
     }
 
     _handleGesture(ev) {
+        if (this._touchInputMode === 'classic') {
+            this._handleGestureClassic(ev);
+        } else {
+            this._handleGestureTrackpad(ev);
+        }
+    }
+
+    _handleGestureClassic(ev) {
         let magnitude;
 
         let pos = clientToElement(ev.detail.clientX, ev.detail.clientY,
@@ -1332,13 +1452,13 @@ export default class RFB extends EventTargetMixin {
             case 'gesturestart':
                 switch (ev.detail.type) {
                     case 'onetap':
-                        this._handleTapEvent(ev, 0x1);
+                        this._handleTapEventClassic(ev, 0x1);
                         break;
                     case 'twotap':
-                        this._handleTapEvent(ev, 0x4);
+                        this._handleTapEventClassic(ev, 0x4);
                         break;
                     case 'threetap':
-                        this._handleTapEvent(ev, 0x2);
+                        this._handleTapEventClassic(ev, 0x2);
                         break;
                     case 'drag':
                         if (this.dragViewport) {
@@ -1484,6 +1604,331 @@ export default class RFB extends EventTargetMixin {
                             this._fakeMouseMove(ev, pos.x, pos.y);
                             this._handleMouseButton(pos.x, pos.y, 0x0);
                         }
+                        break;
+                }
+                break;
+        }
+    }
+
+    // ===== Touch trackpad emulation (touchInputMode: 'trackpad') =====
+
+    _touchEnsureCursor() {
+        if (this._touchCursorAbs === null) {
+            const vp = this._display.viewport;
+            this._touchCursorAbs = { x: vp.x + vp.w / 2, y: vp.y + vp.h / 2 };
+        }
+        return this._touchCursorAbs;
+    }
+
+    _touchClampAbs(pos) {
+        pos.x = Math.max(0, Math.min(this._display.width - 1, pos.x));
+        pos.y = Math.max(0, Math.min(this._display.height - 1, pos.y));
+        return pos;
+    }
+
+    // Framebuffer point -> element/CSS point
+    _touchElementFromAbs(absPos) {
+        const vp = this._display.viewport;
+        const scale = this._display.scale || 1;
+        return { x: (absPos.x - vp.x) * scale, y: (absPos.y - vp.y) * scale };
+    }
+
+    _touchSyncCursorVisual() {
+        if (this._touchCursorAbs === null) { return; }
+        const pos = this._touchElementFromAbs(this._touchCursorAbs);
+        const rect = this._canvas.getBoundingClientRect();
+        this._cursor.move(pos.x + rect.left, pos.y + rect.top);
+    }
+
+    _touchMoveCursor(deltaX, deltaY, bmask) {
+        const cursor = this._touchEnsureCursor();
+        const scale = this._display.scale || 1;
+        const speed = this._touchTrackpadSpeed;
+
+        cursor.x += (deltaX * speed) / scale;
+        cursor.y += (deltaY * speed) / scale;
+        this._touchClampAbs(cursor);
+
+        this._touchRecenterViewport();
+
+        if (bmask !== undefined) {
+            this._mouseButtonMask = bmask;
+        }
+        this._touchSyncCursorVisual();
+        const pos = this._touchElementFromAbs(cursor);
+        this._handleMouseMove(pos.x, pos.y);
+    }
+
+    _touchSendButton(bmask) {
+        const cursor = this._touchEnsureCursor();
+        const pos = this._touchElementFromAbs(cursor);
+        this._handleMouseButton(pos.x, pos.y, bmask);
+    }
+
+    _touchDpr() {
+        return window.devicePixelRatio || 1;
+    }
+
+    // Zoom at which the whole framebuffer fits on screen (max pinch-out)
+    _touchMinZoom() {
+        const size = this._screenSize();
+        const fbW = this._display.width;
+        const fbH = this._display.height;
+        if ((size.w <= 0) || (size.h <= 0) || (fbW <= 0) || (fbH <= 0)) {
+            return TOUCH_ZOOM_MIN;
+        }
+        const dpr = this._touchDpr();
+        return Math.min(size.w * dpr / fbW, size.h * dpr / fbH);
+    }
+
+    // Initial trackpad zoom, matching what the Scaling mode setting would show
+    _touchInitialZoom() {
+        if (this._scaleViewport) {
+            // "Local scaling": autoscale ratio, expressed in zoom units
+            return this._touchMinZoom();
+        }
+        // "None" or "Remote resizing": both show the framebuffer at 1:1
+        return this._touchDpr();
+    }
+
+    // Resize/rotation: resize the viewport, then re-center it on the cursor
+    _touchRefreshLayout() {
+        this._touchApplySizing();
+        this._touchRecenterViewport();
+        this._touchSyncCursorVisual();
+    }
+
+    _touchApplySizing() {
+        if (!this._touchZoomInitialized) {
+            this._touchZoomInitialized = true;
+            this._touchZoom = this._touchInitialZoom();
+        }
+        if (!this._display.clipViewport) {
+            this._display.clipViewport = true;
+        }
+
+        const size = this._screenSize();
+        if ((size.w <= 0) || (size.h <= 0)) { return; }
+
+        const dpr = this._touchDpr();
+        const fbW = this._display.width;
+        const fbH = this._display.height;
+
+        const rawW = (fbW > 0) ? Math.min(size.w * dpr / this._touchZoom, fbW) : size.w * dpr / this._touchZoom;
+        const rawH = (fbH > 0) ? Math.min(size.h * dpr / this._touchZoom, fbH) : size.h * dpr / this._touchZoom;
+        const vpW = Math.max(1, Math.round(rawW));
+        const vpH = Math.max(1, Math.round(rawH));
+
+        this._display.viewportChangeSize(vpW, vpH);
+        // Pick whichever axis is tighter so the canvas stays within the screen
+        this._display.scale = Math.min(size.w / vpW, size.h / vpH);
+    }
+
+    // Pan so the virtual cursor stays centered on screen, clamped to the framebuffer edges
+    _touchRecenterViewport() {
+        const vp = this._display.viewport;
+        const fbW = this._display.width;
+        const fbH = this._display.height;
+
+        if ((vp.w >= fbW) && (vp.h >= fbH)) { return; }
+
+        const cursor = this._touchEnsureCursor();
+        const desiredX = cursor.x - vp.w / 2;
+        const desiredY = cursor.y - vp.h / 2;
+        this._display.viewportChangePos(desiredX - vp.x, desiredY - vp.y);
+    }
+
+    // Apply a pinch-driven zoom level, keeping "anchor" centered on screen
+    _touchApplyZoom(zoom, anchor) {
+        const dpr = this._touchDpr();
+        const minZoom = this._touchMinZoom();
+        zoom = Math.max(minZoom, Math.min(TOUCH_ZOOM_MAX * dpr, zoom));
+        if (zoom === this._touchZoom) { return; }
+
+        this._touchZoom = zoom;
+        this._touchApplySizing();
+
+        if (anchor) {
+            const vp = this._display.viewport;
+            const desiredX = anchor.x - vp.w / 2;
+            const desiredY = anchor.y - vp.h / 2;
+            this._display.viewportChangePos(desiredX - vp.x, desiredY - vp.y);
+        }
+        // Keep the visible cursor dot in sync so a following drag doesn't jump
+        this._touchSyncCursorVisual();
+    }
+
+    // Release a pending tap's mousedown (click, or taken over by something else)
+    _touchFlushPending() {
+        if (this._touchPendingButton === 0) { return; }
+        if (this._touchPendingTimer !== null) {
+            clearTimeout(this._touchPendingTimer);
+            this._touchPendingTimer = null;
+        }
+        this._touchSendButton(0x0);
+        this._touchPendingButton = 0;
+        this._touchPendingPos = null;
+    }
+
+    _touchResolvePendingClick() {
+        this._touchPendingTimer = null;
+        if (this._gestures.pendingSingleTouch) {
+            // A new touch is still being decided; let that event resolve this
+            return;
+        }
+        this._touchFlushPending();
+    }
+
+    _handleTapEventTrackpad(ev, bmask) {
+        // A still-held previous tap becomes a completed click first
+        this._touchFlushPending();
+
+        this._touchEnsureCursor();
+        this._touchSendButton(bmask);
+
+        if (bmask === 0x1) {
+            // Left-click only: hold pending in case a drag follows
+            this._touchPendingButton = bmask;
+            this._touchPendingPos = { x: ev.detail.clientX, y: ev.detail.clientY };
+            this._touchPendingTimer = setTimeout(() => this._touchResolvePendingClick(),
+                                                 TOUCH_PENDING_CLICK_TIMEOUT);
+        } else {
+            this._touchSendButton(0x0);
+        }
+    }
+
+    _handleGestureTrackpad(ev) {
+        switch (ev.type) {
+            case 'gesturestart':
+                switch (ev.detail.type) {
+                    case 'onetap':
+                        this._handleTapEventTrackpad(ev, 0x1);   // Left click
+                        break;
+                    case 'twotap':
+                        this._handleTapEventTrackpad(ev, 0x4);   // Right click
+                        break;
+                    case 'threetap':
+                        this._handleTapEventTrackpad(ev, 0x2);   // Middle click
+                        break;
+                    case 'drag': {
+                        this._touchEnsureCursor();
+                        this._touchDragLastPos = null; // baseline set by first move
+
+                        // A same-spot swipe continues the pending tap into a drag
+                        const samePos = this._touchPendingPos && (Math.hypot(
+                            ev.detail.clientX - this._touchPendingPos.x,
+                            ev.detail.clientY - this._touchPendingPos.y) <= TOUCH_DRAG_SAME_SPOT);
+                        if ((this._touchPendingButton === 0x1) && samePos) {
+                            if (this._touchPendingTimer !== null) {
+                                clearTimeout(this._touchPendingTimer);
+                                this._touchPendingTimer = null;
+                            }
+                            this._touchDragButton = this._touchPendingButton;
+                            this._touchPendingButton = 0;
+                            this._touchPendingPos = null;
+                        } else {
+                            this._touchFlushPending();
+                            this._touchDragButton = 0;
+                        }
+                        break;
+                    }
+                    case 'twodrag':
+                        this._touchFlushPending();
+                        this._touchEnsureCursor();
+                        this._gestureLastMagnitudeX = ev.detail.magnitudeX;
+                        this._gestureLastMagnitudeY = ev.detail.magnitudeY;
+                        break;
+                    case 'pinch':
+                        this._touchFlushPending();
+                        this._touchEnsureCursor();
+                        this._touchZoom = this._display.scale ?
+                            this._display.scale * this._touchDpr() : this._touchZoom;
+                        this._touchZoomStartDist = 0; // baseline set by first move
+                        this._touchZoomStartZoom = this._touchZoom;
+                        this._touchZoomAnchor = { ...this._touchCursorAbs };
+                        break;
+                }
+                break;
+
+            case 'gesturemove':
+                switch (ev.detail.type) {
+                    case 'onetap':
+                    case 'twotap':
+                    case 'threetap':
+                        break;
+                    case 'drag': {
+                        // First move after drag-start just sets the baseline
+                        if (this._touchDragLastPos === null) {
+                            this._touchDragLastPos = { x: ev.detail.clientX, y: ev.detail.clientY };
+                            break;
+                        }
+
+                        const last = this._touchDragLastPos;
+                        const deltaX = ev.detail.clientX - last.x;
+                        const deltaY = ev.detail.clientY - last.y;
+                        this._touchDragLastPos = { x: ev.detail.clientX, y: ev.detail.clientY };
+
+                        this._touchMoveCursor(deltaX, deltaY, this._touchDragButton);
+                        break;
+                    }
+                    case 'twodrag': {
+                        // Wheel steps at the cursor; cursor itself doesn't move
+                        const cpos = this._touchElementFromAbs(this._touchEnsureCursor());
+                        while ((ev.detail.magnitudeY - this._gestureLastMagnitudeY) > GESTURE_SCRLSENS) {
+                            this._handleMouseButton(cpos.x, cpos.y, 0x8);
+                            this._handleMouseButton(cpos.x, cpos.y, 0x0);
+                            this._gestureLastMagnitudeY += GESTURE_SCRLSENS;
+                        }
+                        while ((ev.detail.magnitudeY - this._gestureLastMagnitudeY) < -GESTURE_SCRLSENS) {
+                            this._handleMouseButton(cpos.x, cpos.y, 0x10);
+                            this._handleMouseButton(cpos.x, cpos.y, 0x0);
+                            this._gestureLastMagnitudeY -= GESTURE_SCRLSENS;
+                        }
+                        while ((ev.detail.magnitudeX - this._gestureLastMagnitudeX) > GESTURE_SCRLSENS) {
+                            this._handleMouseButton(cpos.x, cpos.y, 0x20);
+                            this._handleMouseButton(cpos.x, cpos.y, 0x0);
+                            this._gestureLastMagnitudeX += GESTURE_SCRLSENS;
+                        }
+                        while ((ev.detail.magnitudeX - this._gestureLastMagnitudeX) < -GESTURE_SCRLSENS) {
+                            this._handleMouseButton(cpos.x, cpos.y, 0x40);
+                            this._handleMouseButton(cpos.x, cpos.y, 0x0);
+                            this._gestureLastMagnitudeX -= GESTURE_SCRLSENS;
+                        }
+                        break;
+                    }
+                    case 'pinch': {
+                        const dist = Math.hypot(ev.detail.magnitudeX, ev.detail.magnitudeY);
+                        if (this._touchZoomStartDist === 0) {
+                            // First move after pinch-start just sets the baseline
+                            this._touchZoomStartDist = dist;
+                            break;
+                        }
+                        if (this._touchZoomStartDist > 0) {
+                            const ratio = dist / this._touchZoomStartDist;
+                            this._touchApplyZoom(this._touchZoomStartZoom * ratio,
+                                                 this._touchZoomAnchor);
+                        }
+                        break;
+                    }
+                }
+                break;
+
+            case 'gestureend':
+                switch (ev.detail.type) {
+                    case 'onetap':
+                    case 'twotap':
+                    case 'threetap':
+                    case 'twodrag':
+                        break;
+                    case 'drag':
+                        if (this._touchDragButton !== 0) {
+                            this._touchSendButton(0x0);
+                        }
+                        this._touchDragButton = 0;
+                        break;
+                    case 'pinch':
+                        this._touchZoomStartDist = 0;
+                        this._touchZoomAnchor = null;
                         break;
                 }
                 break;
@@ -3024,6 +3469,9 @@ export default class RFB extends EventTargetMixin {
         // Adjust the visible viewport based on the new dimensions
         this._updateClip();
         this._updateScale();
+        if (isTouchDevice && (this._touchInputMode === 'trackpad')) {
+            this._touchRefreshLayout();
+        }
 
         this._updateContinuousUpdates();
 
@@ -3047,7 +3495,8 @@ export default class RFB extends EventTargetMixin {
 
     _shouldShowDotCursor() {
         // Called when this._cursorImage is updated
-        if (!this._showDotCursor) {
+        const forceTrackpadDot = isTouchDevice && (this._touchInputMode === 'trackpad');
+        if (!this._showDotCursor && !forceTrackpadDot) {
             // User does not want to see the dot, so...
             return false;
         }

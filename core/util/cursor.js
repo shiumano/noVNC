@@ -16,7 +16,7 @@ export default class Cursor {
 
         if (useFallback) {
             this._canvas.style.position = 'fixed';
-            this._canvas.style.zIndex = '65535';
+            this._canvas.style.zIndex = '5'; // Below the control bar (z-index: 10)
             this._canvas.style.pointerEvents = 'none';
             // Safari on iOS can select the cursor image
             // https://bugs.webkit.org/show_bug.cgi?id=249223
@@ -125,15 +125,20 @@ export default class Cursor {
         // but our position is relative the _layout viewport_,
         // so try to compensate when we can
         if (window.visualViewport) {
-            this._position.x = clientX + window.visualViewport.offsetLeft;
-            this._position.y = clientY + window.visualViewport.offsetTop;
+            this._position.x = clientX + window.visualViewport.offsetLeft - this._hotSpot.x;
+            this._position.y = clientY + window.visualViewport.offsetTop - this._hotSpot.y;
         } else {
-            this._position.x = clientX;
-            this._position.y = clientY;
+            this._position.x = clientX - this._hotSpot.x;
+            this._position.y = clientY - this._hotSpot.y;
         }
         this._updatePosition();
-        let target = document.elementFromPoint(clientX, clientY);
-        this._updateVisibility(target);
+        if (isTouchDevice) {
+            // No real pointer to be "over" other UI on touch
+            this._showCursor();
+        } else {
+            let target = document.elementFromPoint(clientX, clientY);
+            this._updateVisibility(target);
+        }
     }
 
     _handleMouseOver(event) {
